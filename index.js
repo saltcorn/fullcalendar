@@ -464,6 +464,23 @@ const configuration_workflow = (modconf) => (req) =>
                   "Experimental. Also show events from this online calendar",
                 required: false,
               },
+              {
+                name: "sync_range_to_state",
+                type: "Bool",
+                label: "Share visible dates with other views",
+                sublabel:
+                  "Put the visible month or week in the page state, so other views on the page show the same dates. The calendar also keeps its date and view when a filter changes.",
+                default: false,
+              },
+              {
+                name: "sync_state_field",
+                type: "String",
+                label: "Shared date field",
+                sublabel:
+                  "Other views filter on a date field with this name, like a date range filter does. Leave blank to use the event start field.",
+                required: false,
+                showIf: { sync_range_to_state: true },
+              },
             ],
           });
         },
@@ -686,6 +703,163 @@ const buildTransferedState = (fields, state, excluded) => {
         .join("")
     : "";
 };
+
+/*
+ * "Share visible dates with other views": the calendar keeps its visible range
+ * in the page state under the keys a date range filter uses, so any view with
+ * a field of that name filters on it, plus its view type under its own key.
+ */
+const syncStateKeys = ({ sync_state_field, start_field }, viewname) => {
+  const wanted = (sync_state_field || "").trim();
+  const field = /^[\p{L}\p{N}_]+$/u.test(wanted) ? wanted : start_field;
+  return {
+    from: `_fromdate_${field}`,
+    to: `_todate_${field}`,
+    view: `_cal_${viewname.replace(/[^A-Za-z0-9]/g, "_")}_view`,
+  };
+};
+
+const STANDARD_VIEWS = [
+  "dayGridDay",
+  "dayGridWeek",
+  "dayGridMonth",
+  "dayGridYear",
+  "timeGridDay",
+  "timeGridWeek",
+  "listDay",
+  "listWeek",
+  "listMonth",
+  "listYear",
+  "multiMonthYear",
+];
+
+// The date and view type to open on, read back from the page state. Both go
+// into the page script, so only a plain date and a known view are accepted.
+const syncedStart = (
+  state,
+  keys,
+  { initialView, calendar_view_options },
+  premium
+) => {
+  const from = state[keys.from];
+  const view = state[keys.view];
+  const knownView =
+    typeof view === "string" &&
+    (STANDARD_VIEWS.includes(view) ||
+      (premium && /^(resource|timeline)[A-Za-z]*$/.test(view)) ||
+      view === initialView ||
+      (calendar_view_options || "").split(/[\s,]+/).includes(view));
+  return {
+    date:
+      typeof from === "string" && /^\d{4}-\d{2}-\d{2}$/.test(from)
+        ? from
+        : null,
+    view: knownView ? view : null,
+  };
+};
+
+const withoutKeys = (obj, keys) => {
+  const result = { ...obj };
+  for (const k of keys) delete result[k];
+  return result;
+};
+
+/*
+ * Browser side of the sync. Each date change writes the range into the page
+ * URL and reloads the other views that follow the page state, adding the
+ * range to each one's own query. In a modal, a view with local state or the
+ * mobile app it sets the state the way a filter does, which re-renders.
+ */
+const syncScript = (keys, defaultView) => `
+  var syncKeys = ${JSON.stringify(keys)};
+  var syncDefaultView = ${JSON.stringify(defaultView)};
+  var syncFirst = true, syncLast = null, syncTimer = null, syncSeq = 0;
+  var syncRange = {};
+  function syncYmd(d) {
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") +
+      "-" + String(d.getDate()).padStart(2, "0");
+  }
+  function syncApply(url, kvs) {
+    var out = url;
+    Object.keys(kvs).forEach(function (k) {
+      out = kvs[k] === null
+        ? removeQueryStringParameter(out, k)
+        : updateQueryStringParameter(out, k, kvs[k]);
+    });
+    return out === url ? url : invalidate_pagings(out);
+  }
+  function syncRangeToState(info) {
+    var last = new Date(info.view.currentEnd.getTime());
+    last.setDate(last.getDate() - 1);
+    syncRange = {};
+    syncRange[syncKeys.from] = syncYmd(info.view.currentStart);
+    syncRange[syncKeys.to] = syncYmd(last);
+    var kvs = Object.assign({}, syncRange);
+    kvs[syncKeys.view] =
+      info.view.type === syncDefaultView ? null : info.view.type;
+    var sig = JSON.stringify(kvs);
+    if (sig === syncLast) return; // datesSet can repeat for the same dates
+    syncLast = sig;
+    var first = syncFirst;
+    syncFirst = false;
+    if (!getIsNode() || $(calendarEl).closest("[data-sc-local-state], #scmodal").length) {
+      // a modal isn't open yet when its calendar first renders, so its state
+      // can't be read then: only the user's moves are shared
+      if (first) return;
+      var stateKvs = {};
+      Object.keys(kvs).forEach(function (k) {
+        stateKvs[k] = kvs[k] === null ? { unset: true } : kvs[k];
+      });
+      set_state_fields(stateKvs, false, calendarEl);
+      return;
+    }
+    // on load, a range already in the state (this calendar's, before a
+    // re-render, or a date filter's) is kept
+    if (first && new URLSearchParams(location.search).has(syncKeys.from)) return;
+    var newUrl = syncApply(window.location.href, kvs);
+    if (newUrl === window.location.href) return;
+    window.history.replaceState(window.history.state, "", newUrl);
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(syncReloadOthers, first ? 0 : 300);
+  }
+  function syncReloadOthers() {
+    if (!document.body.contains(calendarEl)) return;
+    var seq = ++syncSeq;
+    var embeds = "[data-sc-embed-viewname][data-sc-view-source]";
+    // views that contain this calendar, have their own state or sit in a
+    // modal are left alone
+    function follows(el) {
+      return !el.contains(calendarEl) &&
+        !$(el).closest("[data-sc-local-state], #scmodal").length;
+    }
+    $(embeds).each(function () {
+      if (!follows(this)) return;
+      // a view inside one being reloaded comes back with it
+      if ($(this).parents(embeds).toArray().some(follows)) return;
+      var $e = $(this);
+      var src = $e.attr("data-sc-view-source");
+      var url = syncApply(src, syncRange);
+      if (url === src) return;
+      if (!$.trim($e.html())) {
+        // lazy view not opened yet: it loads from its source when opened
+        $e.attr("data-sc-view-source", url);
+        return;
+      }
+      $.ajax(url, {
+        headers: { pjaxpageload: "true", localizedstate: "true" },
+        success: function (res) {
+          if (seq !== syncSeq) return; // the calendar has moved on since
+          $e.replaceWith(res);
+          initialize_page();
+        },
+        error: function (res) {
+          if (!checkNetworkError(res))
+            notifyAlert({ type: "danger", text: res.responseText });
+        },
+      });
+    });
+  }
+`;
 const durationIsFloat = (fields, duration_field) => {
   const field = fields.find((f) => f.name === duration_field);
   if (!field) return false;
@@ -787,10 +961,19 @@ const run =
       progressive_load,
       resource_field,
       limit_resources,
+      sync_range_to_state,
       ...rest
     } = config;
     const table = await Table.findOne({ id: table_id });
     const fields = await table.getFields();
+    const syncKeys = sync_range_to_state
+      ? syncStateKeys(config, viewname)
+      : null;
+    const synced = syncKeys
+      ? syncedStart(state, syncKeys, config, modcfg?.enable_premium)
+      : {};
+    // the calendar loads its own dates, so the shared range doesn't limit it
+    if (syncKeys) state = withoutKeys(state, Object.values(syncKeys));
     readState(state, fields);
 
     let events = [];
@@ -930,6 +1113,7 @@ const run =
   }`
       : ""
   }
+  ${syncKeys ? syncScript(syncKeys, initialView) : ""}
   var applyShowifRequested = false;
   function requestApplyShowif() {
     if(applyShowifRequested) return;
@@ -967,6 +1151,7 @@ const run =
       }" + filterBtn;
       calendar.setOption("headerToolbar", toolbar);
       addOverflowHidden();
+      ${syncKeys ? "syncRangeToState(info);" : ""}
     },
     ${resources ? `resources: ${JSON.stringify(resources)},` : ""}
     locale: locale,
@@ -977,7 +1162,8 @@ const run =
       right: '${calendar_view_options}',
     },    
     navLinks: true,
-    initialView: '${initialView}',
+    initialView: '${synced.view || initialView}',
+    ${synced.date ? `initialDate: '${synced.date}',` : ""}
     nowIndicator: ${nowIndicator},
     weekNumbers: ${weekNumbers},
     eventColor: '${default_event_color}',
@@ -1652,4 +1838,8 @@ module.exports = {
       connectedObjects,
     },
   ],
+  // functions of the module configuration, like the other facilities,
+  // because this plugin has a configuration_workflow
+  importers: () => ({ iCalendar: require("./ical").importer }),
+  exporters: () => ({ iCalendar: require("./ical").exporter }),
 };
