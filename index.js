@@ -1076,6 +1076,15 @@ const run =
       }
       ${"+" + `'${transferedSelectState}'`};
 
+      const resourceField = ${JSON.stringify(resource_field)};
+      if (resourceField && info.resource?.id != null) {
+        // The selected resource takes precedence over any filter on this field.
+        const [path, query] = url.split("?");
+        const params = new URLSearchParams(query);
+        params.set(resourceField, info.resource.id);
+        url = path + "?" + params;
+      }
+
       if (createInPopup) ajax_modal(url);
       else location.href = url;
     },`
